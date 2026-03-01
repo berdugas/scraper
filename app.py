@@ -15,6 +15,32 @@ from scraper import (
 )
 
 # ---------------------------------------------------------------------------
+# Page type labels (full labels for expander/banner, short for metric tile)
+# ---------------------------------------------------------------------------
+
+_PAGE_TYPE_LABELS = {
+    "algolia":         "Algolia InstantSearch (EasyFairs)",
+    "react":           "React (JS-rendered)",
+    "nextjs":          "Next.js (JS-rendered)",
+    "nuxt":            "Nuxt.js (JS-rendered)",
+    "angular":         "Angular (JS-rendered)",
+    "vue":             "Vue.js (JS-rendered)",
+    "dynamic_unknown": "Dynamic / Unknown JS Framework",
+    "standard_html":   "Standard HTML",
+}
+
+_PAGE_TYPE_SHORT = {
+    "algolia":         "Algolia",
+    "react":           "React",
+    "nextjs":          "Next.js",
+    "nuxt":            "Nuxt.js",
+    "angular":         "Angular",
+    "vue":             "Vue.js",
+    "dynamic_unknown": "Dynamic JS",
+    "standard_html":   "Standard HTML",
+}
+
+# ---------------------------------------------------------------------------
 # Page config
 # ---------------------------------------------------------------------------
 
@@ -372,12 +398,14 @@ def _render_explorer():
     # ---- Page Summary ----
     st.subheader("Page Summary")
     summary = er.get("summary", {})
-    c1, c2, c3, c4, c5 = st.columns(5)
+    c1, c2, c3, c4, c5, c6 = st.columns([1, 1, 1, 1, 1, 2])
     c1.metric("Links", summary.get("total_links", 0))
     c2.metric("Buttons", summary.get("total_buttons", 0))
     c3.metric("Forms", summary.get("total_forms", 0))
     c4.metric("Inputs", summary.get("total_inputs", 0))
     c5.metric("Repeating Patterns", len(er.get("repeating_structures", [])))
+    _pt = insp.get("page_type") or "standard_html"
+    c6.metric("Page Type", _PAGE_TYPE_SHORT.get(_pt, _pt))
 
     # ---- Validation Report (auto, appears after explore) ----
     _render_validation_report()
@@ -675,6 +703,8 @@ def _render_quick_inspect():
             st.text(f"List URL:        {r['list_url']}")
             st.text(f"Method:          {r['nav_method']}")
             st.text(f"Page Title:      {r['page_title'] or 'N/A'}")
+            _pt = r.get("page_type") or "standard_html"
+            st.text(f"Page Type:       {_PAGE_TYPE_LABELS.get(_pt, _pt)}")
             st.text(f"HTML Size:       {r['html_length']:,} chars")
 
         with col_right:
@@ -848,6 +878,15 @@ def run_scrape(limit: int):
             nav_area.info(
                 f"**Step 1 — Exhibitor list page** ({label})\n\n"
                 f"`{result['url']}`"
+            )
+
+        # ---- Page type detected ----
+        elif phase == "page_type_detected":
+            _pt = event["page_type"]
+            _label = _PAGE_TYPE_LABELS.get(_pt, _pt)
+            nav_area.info(
+                f"**Page type detected: {_label}**\n\n"
+                f"Applying the appropriate scraping strategy..."
             )
 
         # ---- Phase 1: Collecting debug info ----

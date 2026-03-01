@@ -67,6 +67,16 @@ _NAV_KEYWORDS = {
 
 _CAPTCHA_SIGNALS = ["g-recaptcha", "h-captcha", "/captcha", "cf-turnstile"]
 
+# Generic DOM stability / scroll detection engine constants
+DOM_STABLE_POLL_INTERVAL       = 0.5   # seconds between DOM checks
+DOM_STABLE_THRESHOLD           = 2     # consecutive stable checks before proceeding
+DOM_STABLE_MAX_WAIT            = 15.0  # maximum seconds to wait
+ALGOLIA_SCROLL_WAIT            = 1.5   # seconds between scroll steps
+ALGOLIA_SCROLL_STEP            = 700   # pixels per scroll step
+ALGOLIA_SCROLL_MAX_STEPS       = 15    # maximum scroll attempts
+DYNAMIC_LINK_GROWTH_THRESHOLD  = 1.2   # live DOM link count ratio vs raw HTML to flag as dynamic
+SCROLL_STABILISE_SLEEP         = 1.0   # initial sleep before first scroll in _scroll_until_stable
+
 # ---------------------------------------------------------------------------
 # WebDriver factory
 # ---------------------------------------------------------------------------
@@ -96,13 +106,153 @@ def create_driver(headless: bool = True, driver_path: str = "") -> webdriver.Chr
 
 
 # ---------------------------------------------------------------------------
+# Layer 1 — Generic Detection Engine
+# ---------------------------------------------------------------------------
+
+def _wait_for_dom_stable(
+    driver: webdriver.Chrome,
+    poll_interval: float = DOM_STABLE_POLL_INTERVAL,
+    stable_threshold: int = DOM_STABLE_THRESHOLD,
+    max_wait: float = DOM_STABLE_MAX_WAIT,
+) -> int:
+    """
+    Poll the DOM until the number of <a> tags stops changing.
+    Works for any JS framework without platform-specific knowledge.
+    Returns the final stable link count.
+
+    Performance note: On standard HTML pages the DOM is already stable, but this
+    function still runs at least one poll cycle (DOM_STABLE_POLL_INTERVAL seconds,
+    default 0.5s) before confirming stability. This is a known trade-off: across
+    hundreds of exhibitor detail page loads it adds ~500ms × N to the total scrape
+    time. Acceptable for correctness; adjust DOM_STABLE_POLL_INTERVAL if needed.
+    """
+    start = time.time()
+    prev_count = len(driver.find_elements(By.TAG_NAME, "a"))
+    stable_ticks = 0
+
+    while time.time() - start < max_wait:
+        time.sleep(poll_interval)
+        count = len(driver.find_elements(By.TAG_NAME, "a"))
+        if count == prev_count:
+            stable_ticks += 1
+            if stable_ticks >= stable_threshold:
+                break
+        else:
+            stable_ticks = 0
+            prev_count = count
+
+    return prev_count
+
+
+def _detect_page_type(
+    driver: webdriver.Chrome,
+    soup: BeautifulSoup,
+    raw_html: str,
+) -> str:
+    """
+    Fingerprint the page to identify its JavaScript framework or rendering pattern.
+    Returns a string identifier used to select the scraping strategy.
+
+    Known limitation: when called from the _inspect_page_core else-branch
+    (list_url == url, page already loaded), raw_html is set to driver.page_source
+    (the rendered DOM). In this case raw_link_count == live_link_count, so the
+    dynamic_unknown fallback (check 7) is silently disabled. Algolia and other
+    framework DOM checks (1–6) still function correctly as the driver is live.
+    """
+    # 1. Algolia InstantSearch (EasyFairs and similar)
+    if driver.find_elements(By.CSS_SELECTOR, "li.ais-Hits-item"):
+        return "algolia"
+    if driver.find_elements(By.CSS_SELECTOR, "article.card--clickable"):
+        return "algolia"
+
+    # 2. React
+    if soup.find(attrs={"data-reactroot": True}):
+        return "react"
+
+    # 3. Next.js
+    if soup.find(id="__next"):
+        return "nextjs"
+
+    # 4. Nuxt.js
+    if soup.find(id="__nuxt"):
+        return "nuxt"
+
+    # 5. Angular
+    if soup.find(attrs={"ng-version": True}):
+        return "angular"
+
+    # 6. Vue (scoped CSS attribute prefix)
+    # Using attrs= lambda avoids iterating every tag's attribute list manually.
+    # Performance note: still O(tags × attrs) on large pages — acceptable for
+    # fingerprinting but noted as a known cost on Vue-heavy sites.
+    try:
+        if soup.find(True, attrs=lambda a: any(k.startswith("data-v-") for k in a)):
+            return "vue"
+    except Exception:
+        pass  # defensive — malformed attrs should not crash detection
+
+    # 7. Unknown dynamic JS: live DOM has DYNAMIC_LINK_GROWTH_THRESHOLD more links
+    #    than raw HTML snapshot. Disabled when raw_html == rendered_html (see docstring).
+    raw_soup = BeautifulSoup(raw_html, "lxml")
+    raw_link_count = len(raw_soup.find_all("a", href=True))
+    live_link_count = len(driver.find_elements(By.TAG_NAME, "a"))
+    if live_link_count > raw_link_count * DYNAMIC_LINK_GROWTH_THRESHOLD:
+        return "dynamic_unknown"
+
+    return "standard_html"
+
+
+def _scroll_until_stable(
+    driver: webdriver.Chrome,
+    page_type: str,
+    progress_callback=None,
+) -> None:
+    """
+    Scroll incrementally until no new content loads.
+    Uses Algolia-specific element counting for Algolia pages;
+    generic <a> tag counting for all others.
+    """
+    time.sleep(SCROLL_STABILISE_SLEEP)  # let initial render stabilise before first scroll
+
+    # Define selector up-front so it is always bound regardless of page_type,
+    # preventing any potential UnboundLocalError if new page types are added later.
+    selector = None
+    if page_type == "algolia":
+        selector = "li.ais-Hits-item"
+        prev_count = len(driver.find_elements(By.CSS_SELECTOR, selector))
+    else:
+        prev_count = len(driver.find_elements(By.TAG_NAME, "a"))
+
+    for i in range(ALGOLIA_SCROLL_MAX_STEPS):
+        driver.execute_script(f"window.scrollBy(0, {ALGOLIA_SCROLL_STEP});")
+        time.sleep(ALGOLIA_SCROLL_WAIT)
+
+        if selector:
+            new_count = len(driver.find_elements(By.CSS_SELECTOR, selector))
+        else:
+            new_count = len(driver.find_elements(By.TAG_NAME, "a"))
+
+        if progress_callback:
+            progress_callback(f"Scroll step {i + 1}: {new_count} items loaded...")
+
+        if new_count == prev_count:
+            break
+        prev_count = new_count
+
+
+# ---------------------------------------------------------------------------
 # Safe page loader with retries
 # ---------------------------------------------------------------------------
 
-def _load_page(driver: webdriver.Chrome, url: str, algolia: bool = False) -> str | None:
+def _load_page(driver: webdriver.Chrome, url: str) -> tuple[str, str] | tuple[None, None]:
     """
     Load a URL with retry logic (exponential backoff).
-    Returns page HTML or None on failure.
+    Returns (raw_html, rendered_html) tuple, or (None, None) on failure.
+
+    raw_html is an early DOM snapshot captured after <body> appears but before JS
+    frameworks finish rendering. It is NOT the raw server HTML — synchronous scripts
+    may already have modified the DOM — but it is meaningfully different from the
+    fully rendered DOM on JS-heavy pages, which is what matters for _detect_page_type.
     """
     for attempt in range(MAX_RETRIES):
         try:
@@ -110,30 +260,14 @@ def _load_page(driver: webdriver.Chrome, url: str, algolia: bool = False) -> str
             WebDriverWait(driver, PAGE_LOAD_TIMEOUT).until(
                 EC.presence_of_element_located((By.TAG_NAME, "body"))
             )
-            time.sleep(1.0)  # brief settle time for JS rendering
-
-            # Secondary wait: only activated for known Algolia list pages
-            if algolia:
-                try:
-                    WebDriverWait(driver, 10).until(
-                        EC.presence_of_element_located(
-                            (By.CSS_SELECTOR, "li.ais-Hits-item")
-                        )
-                    )
-                except TimeoutException:
-                    try:
-                        WebDriverWait(driver, 5).until(
-                            EC.presence_of_element_located(
-                                (By.CSS_SELECTOR, "article.card--clickable")
-                            )
-                        )
-                    except TimeoutException:
-                        pass  # Not Algolia — continue normally
-
-            html = driver.page_source
-            if not html or len(html.strip()) < 100:
-                return None
-            return html
+            # Early DOM snapshot — before JS frameworks finish rendering
+            raw_html = driver.execute_script("return document.documentElement.outerHTML;")
+            # Wait for DOM to stabilise (works for any JS framework)
+            _wait_for_dom_stable(driver)
+            rendered_html = driver.page_source
+            if not rendered_html or len(rendered_html.strip()) < 100:
+                return None, None
+            return raw_html, rendered_html
         except TimeoutException:
             wait = 2 ** (attempt + 1)
             time.sleep(wait)
@@ -141,7 +275,7 @@ def _load_page(driver: webdriver.Chrome, url: str, algolia: bool = False) -> str
             if attempt == MAX_RETRIES - 1:
                 raise
             time.sleep(2 ** (attempt + 1))
-    return None
+    return None, None
 
 
 def _detect_captcha(html: str) -> bool:
@@ -166,7 +300,7 @@ def find_exhibitor_list_url(
         "confidence": float 0-1,
       }
     """
-    html = _load_page(driver, url)
+    _, html = _load_page(driver, url)
     if not html:
         return {"url": url, "method": "unchanged", "confidence": 0.0}
 
@@ -227,7 +361,7 @@ def find_exhibitor_list_url(
 # Pagination detection (page 1 only — no navigation)
 # ---------------------------------------------------------------------------
 
-def _detect_pagination_signals(soup: BeautifulSoup, list_url: str) -> dict:
+def _detect_pagination_signals(soup: BeautifulSoup, list_url: str, page_type: str = "standard_html") -> dict:
     """
     Detect pagination mechanisms on the current page WITHOUT navigating.
     Analyzes HTML structure to identify next buttons, load-more buttons,
@@ -308,13 +442,13 @@ def _detect_pagination_signals(soup: BeautifulSoup, list_url: str) -> dict:
             result["type"] = "page_numbers"
 
     # 4. Algolia scroll-based results (no traditional pagination)
-    if not result["detected"] and soup.select("li.ais-Hits-item"):
+    # Uses page_type rather than re-querying the soup for ais-Hits-item — type is already known.
+    # Known limitation: "results" anchor is English only; other languages fall back to first number.
+    if not result["detected"] and page_type == "algolia":
         result["detected"] = True
         result["type"] = "algolia_scroll"
-        # Try to read total from Algolia stats widget (<div class="ais-Stats">57 results found</div>)
         stats_el = soup.find(class_=re.compile(r"ais-stats", re.I))
         if stats_el:
-            # Anchoring to "results" works for English; multilingual support is a known limitation
             m = re.search(r"(\d+)\s+results", stats_el.get_text(), re.I)
             if not m:
                 m = re.search(r"(\d+)", stats_el.get_text())  # fallback: first number
@@ -357,6 +491,7 @@ def _inspect_page_core(
         "links": [],
         "link_count": 0,
         "score_threshold": 3,
+        "page_type": None,
         "pagination": {"detected": False, "type": None, "next_url": None,
                         "page_numbers": [], "estimated_total_pages": None,
                         "estimated_total_exhibitors": None},
@@ -375,10 +510,13 @@ def _inspect_page_core(
         # find_exhibitor_list_url loaded the *original* url internally.
         # If it found a different list_url, we need to load that page now.
         if list_url != url:
-            html = _load_page(driver, list_url)
+            raw_html, html = _load_page(driver, list_url)
         else:
-            # The page is already loaded from find_exhibitor_list_url
-            html = driver.page_source
+            # The page is already loaded from find_exhibitor_list_url.
+            # raw_html == rendered html here (JS has already run); the
+            # dynamic_unknown check in _detect_page_type is thus disabled for
+            # this branch, but Algolia/framework DOM checks remain functional.
+            raw_html = html = driver.page_source
 
         if not html or len(html.strip()) < 100:
             result["issues"].append("Failed to load page — empty or too short response")
@@ -395,6 +533,8 @@ def _inspect_page_core(
 
         # ---- Step 4: Parse and extract title ----
         soup = BeautifulSoup(html, "lxml")
+        page_type = _detect_page_type(driver, soup, raw_html)
+        result["page_type"] = page_type
         if soup.title and soup.title.string:
             result["page_title"] = soup.title.string.strip()
 
@@ -467,7 +607,7 @@ def _inspect_page_core(
             result["issues"].append("No exhibitor links detected on this page")
 
         # ---- Step 7: Pagination detection (page 1 only) ----
-        pagination = _detect_pagination_signals(soup, list_url)
+        pagination = _detect_pagination_signals(soup, list_url, page_type=page_type)
 
         # Estimate total exhibitors
         if pagination.get("estimated_total_pages") and len(accepted) > 0:
@@ -715,7 +855,7 @@ def collect_exhibitor_links(
     max_count: int = 500,
     progress_callback=None,
     debug_callback=None,
-) -> list[str]:
+) -> tuple[list[str], str]:
     """
     Collect individual exhibitor page URLs from a list page.
     Uses multi-strategy detection: container detection, URL patterns,
@@ -790,30 +930,23 @@ def collect_exhibitor_links(
         return accepted
 
     # ---- Initial page ----
-    html = _load_page(driver, list_url, algolia=True)
+    raw_html, html = _load_page(driver, list_url)
     if not html:
-        return []
+        return [], "standard_html"
     all_links.extend(_extract_links_from_page(html))
 
-    # ---- Algolia pre-processing: incremental scroll to trigger all lazy loads ----
-    hit_elements = driver.find_elements(By.CSS_SELECTOR, "li.ais-Hits-item")
-    is_algolia = bool(hit_elements)
-    if is_algolia:
-        time.sleep(1.0)  # let initial render stabilise before first scroll
-        prev_count = len(hit_elements)
-        for _ in range(15):
-            driver.execute_script("window.scrollBy(0, 700);")
-            time.sleep(1.5)
-            new_count = len(driver.find_elements(By.CSS_SELECTOR, "li.ais-Hits-item"))
-            if new_count == prev_count:
-                break
-            prev_count = new_count
-        # Re-extract now that all cards are in the DOM; seen set deduplicates automatically
-        new_links = _extract_links_from_page(driver.page_source)
-        if new_links:
-            all_links.extend(new_links)
-            if progress_callback:
-                progress_callback(f"Algolia scroll loaded {len(all_links)} links...")
+    # ---- Generic detection + scroll ----
+    soup = BeautifulSoup(html, "lxml")
+    page_type = _detect_page_type(driver, soup, raw_html)
+    _debug(f"Page type detected: {page_type}")
+    _scroll_until_stable(driver, page_type, progress_callback)
+    # Re-extract now that all lazy-loaded content is in the DOM;
+    # the outer seen set (closure) deduplicates automatically.
+    new_links = _extract_links_from_page(driver.page_source)
+    if new_links:
+        all_links.extend(new_links)
+        if progress_callback:
+            progress_callback(f"After scroll: {len(all_links)} links total")
 
     if progress_callback:
         progress_callback(f"Collected {len(all_links)} links...")
@@ -857,7 +990,7 @@ def collect_exhibitor_links(
                     next_url = urljoin(list_url, href)
                     if _normalize_url(next_url) == _normalize_url(list_url):
                         break  # Same URL = no real pagination
-                    html = _load_page(driver, next_url, algolia=is_algolia)
+                    _, html = _load_page(driver, next_url)
                     if not html:
                         break
                     new_links = _extract_links_from_page(html)
@@ -910,7 +1043,7 @@ def collect_exhibitor_links(
         break  # No more pages or scroll content
 
     _debug(f"Total exhibitor links collected: {len(all_links[:max_count])}")
-    return all_links[:max_count]
+    return all_links[:max_count], page_type
 
 
 # ---------------------------------------------------------------------------
@@ -931,7 +1064,7 @@ def scrape_exhibitor(
     time.sleep(delay)
 
     try:
-        html = _load_page(driver, url)
+        _, html = _load_page(driver, url)
     except WebDriverException as e:
         return {"exhibitor_url": url, "_error": f"load_failed: {e}", "company_name": None}
 
@@ -1063,10 +1196,14 @@ def run_scraper(
                 _debug_messages.append(msg)
 
             yield {"phase": "collecting", "count": 0}
-            remaining_urls = collect_exhibitor_links(
+            remaining_urls, page_type = collect_exhibitor_links(
                 driver, list_url, max_count=max_exhibitors,
                 debug_callback=_debug_cb,
             )
+            # Note: page_type_detected is yielded after collect_exhibitor_links returns,
+            # so the detection banner appears after the scroll is already complete.
+            # This is a known UI ordering quirk — see plan for details.
+            yield {"phase": "page_type_detected", "page_type": page_type}
             # Yield debug info so UI can display it
             for msg in _debug_messages:
                 yield {"phase": "collecting_debug", "message": msg}
