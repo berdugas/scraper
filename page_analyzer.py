@@ -115,6 +115,8 @@ def score_exhibitor_link(
     card_keywords = [
         "card", "item", "exhibitor", "company", "participant",
         "list-item", "grid-item", "result", "entry",
+        "ais-hits", "hit__container", "card--clickable", "card__link",  # EasyFairs/Algolia
+        "ais-highlight", "hit__body",                                    # broader Algolia coverage
     ]
     for kw in card_keywords:
         if kw in parent_classes:
@@ -148,6 +150,9 @@ def find_exhibitor_container(soup: BeautifulSoup):
     """
     # Direct class-based selectors (most common patterns)
     container_selectors = [
+        "[class*='ais-Hits']",        # EasyFairs/Algolia — most specific, try first
+        "[class*='hit__container']",  # EasyFairs/Algolia
+        "[class*='card--clickable']", # EasyFairs/Algolia
         "[class*='exhibitor-list']",
         "[class*='exhibitorlist']",
         "[class*='exhibitor-gallery']",

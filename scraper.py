@@ -99,7 +99,7 @@ def create_driver(headless: bool = True, driver_path: str = "") -> webdriver.Chr
 # Safe page loader with retries
 # ---------------------------------------------------------------------------
 
-def _load_page(driver: webdriver.Chrome, url: str) -> str | None:
+def _load_page(driver: webdriver.Chrome, url: str, algolia: bool = False) -> str | None:
     """
     Load a URL with retry logic (exponential backoff).
     Returns page HTML or None on failure.
@@ -111,6 +111,25 @@ def _load_page(driver: webdriver.Chrome, url: str) -> str | None:
                 EC.presence_of_element_located((By.TAG_NAME, "body"))
             )
             time.sleep(1.0)  # brief settle time for JS rendering
+
+            # Secondary wait: only activated for known Algolia list pages
+            if algolia:
+                try:
+                    WebDriverWait(driver, 10).until(
+                        EC.presence_of_element_located(
+                            (By.CSS_SELECTOR, "li.ais-Hits-item")
+                        )
+                    )
+                except TimeoutException:
+                    try:
+                        WebDriverWait(driver, 5).until(
+                            EC.presence_of_element_located(
+                                (By.CSS_SELECTOR, "article.card--clickable")
+                            )
+                        )
+                    except TimeoutException:
+                        pass  # Not Algolia — continue normally
+
             html = driver.page_source
             if not html or len(html.strip()) < 100:
                 return None
@@ -287,6 +306,20 @@ def _detect_pagination_signals(soup: BeautifulSoup, list_url: str) -> dict:
         if not result["detected"]:
             result["detected"] = True
             result["type"] = "page_numbers"
+
+    # 4. Algolia scroll-based results (no traditional pagination)
+    if not result["detected"] and soup.select("li.ais-Hits-item"):
+        result["detected"] = True
+        result["type"] = "algolia_scroll"
+        # Try to read total from Algolia stats widget (<div class="ais-Stats">57 results found</div>)
+        stats_el = soup.find(class_=re.compile(r"ais-stats", re.I))
+        if stats_el:
+            # Anchoring to "results" works for English; multilingual support is a known limitation
+            m = re.search(r"(\d+)\s+results", stats_el.get_text(), re.I)
+            if not m:
+                m = re.search(r"(\d+)", stats_el.get_text())  # fallback: first number
+            if m:
+                result["estimated_total_exhibitors"] = int(m.group(1))
 
     return result
 
@@ -757,10 +790,30 @@ def collect_exhibitor_links(
         return accepted
 
     # ---- Initial page ----
-    html = _load_page(driver, list_url)
+    html = _load_page(driver, list_url, algolia=True)
     if not html:
         return []
     all_links.extend(_extract_links_from_page(html))
+
+    # ---- Algolia pre-processing: incremental scroll to trigger all lazy loads ----
+    hit_elements = driver.find_elements(By.CSS_SELECTOR, "li.ais-Hits-item")
+    is_algolia = bool(hit_elements)
+    if is_algolia:
+        time.sleep(1.0)  # let initial render stabilise before first scroll
+        prev_count = len(hit_elements)
+        for _ in range(15):
+            driver.execute_script("window.scrollBy(0, 700);")
+            time.sleep(1.5)
+            new_count = len(driver.find_elements(By.CSS_SELECTOR, "li.ais-Hits-item"))
+            if new_count == prev_count:
+                break
+            prev_count = new_count
+        # Re-extract now that all cards are in the DOM; seen set deduplicates automatically
+        new_links = _extract_links_from_page(driver.page_source)
+        if new_links:
+            all_links.extend(new_links)
+            if progress_callback:
+                progress_callback(f"Algolia scroll loaded {len(all_links)} links...")
 
     if progress_callback:
         progress_callback(f"Collected {len(all_links)} links...")
@@ -804,7 +857,7 @@ def collect_exhibitor_links(
                     next_url = urljoin(list_url, href)
                     if _normalize_url(next_url) == _normalize_url(list_url):
                         break  # Same URL = no real pagination
-                    html = _load_page(driver, next_url)
+                    html = _load_page(driver, next_url, algolia=is_algolia)
                     if not html:
                         break
                     new_links = _extract_links_from_page(html)
