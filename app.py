@@ -76,6 +76,8 @@ if "validation_results" not in st.session_state:
     st.session_state.validation_results = None
 if "validation_auto_selected" not in st.session_state:
     st.session_state.validation_auto_selected = False
+if "link_group_sections" not in st.session_state:
+    st.session_state.link_group_sections = {}
 
 # ---------------------------------------------------------------------------
 # Sidebar — settings
@@ -245,12 +247,21 @@ if explore_btn:
     # Build link groups for validation from detected patterns + high-score links
     _sections = result.get("links_by_section", {})
     _link_groups = {}
+    _link_group_sections = {}
+
+    # Extract language prefix (ISO 639: 2-3 chars) for pattern prioritisation
+    from urllib.parse import urlparse as _up
+    _parsed_input = _up(url_input.strip())
+    _path_segs = [s for s in _parsed_input.path.split("/") if s]
+    _input_lang = _path_segs[0] if _path_segs and len(_path_segs[0]) <= 3 else ""
 
     for _pat in _sections.get("patterns", []):
         _label = _pat["label"]
         _urls = [s["url"] for s in _pat.get("sample_links", []) if s.get("url")]
+        _dominant = _pat.get("dominant_section", "unknown")
         if _urls:
             _link_groups[_label] = _urls
+            _link_group_sections[_label] = _dominant
 
     _top_links = [
         l["url"] for l in _sections.get("main_content", [])
@@ -258,6 +269,16 @@ if explore_btn:
     ]
     if _top_links:
         _link_groups["High-Score Main Content Links"] = _top_links[:5]
+        _link_group_sections["High-Score Main Content Links"] = "main_content"
+
+    # Sort so patterns whose URL prefix matches the input language come first
+    if _input_lang:
+        _link_groups = dict(
+            sorted(
+                _link_groups.items(),
+                key=lambda item: (0 if f"/{_input_lang}/" in item[0] else 1),
+            )
+        )
 
     if _link_groups:
         _n_tests = sum(min(3, len(v)) for v in _link_groups.values())
@@ -275,6 +296,7 @@ if explore_btn:
                 user_instructions=instructions_input.strip(),
             )
             st.session_state.validation_results = _validation
+            st.session_state.link_group_sections = _link_group_sections
 
         # Auto-select the best recommended group
         _recommended = [v for v in _validation if v["recommended"]]
@@ -305,6 +327,17 @@ def _render_validation_report():
             "You can override this selection using the buttons below."
         )
 
+    section_map = st.session_state.get("link_group_sections", {})
+    _section_display = {
+        "main_content": "🟢 Links sourced from: Main Content",
+        "navigation":   "🟡 Links sourced from: Navigation (may not be exhibitor pages)",
+        "footer":       "🟡 Links sourced from: Footer (may not be exhibitor pages)",
+        "header":       "🟡 Links sourced from: Header (may not be exhibitor pages)",
+        "sidebar":      "🟠 Links sourced from: Sidebar",
+        "other":        "⚪ Links sourced from: Unclassified section",
+        "unknown":      "⚪ Links sourced from: Unknown",
+    }
+
     for group in validation:
         label = group["group_label"]
         pass_count = group["pass_count"]
@@ -329,6 +362,8 @@ def _render_validation_report():
             f"Tested {total} link(s) → **{pass_count}/{total} contained usable company data**"
             + (f"  (avg confidence: {avg_conf:.0%})" if total > 0 else "")
         )
+        dominant = section_map.get(label, "unknown")
+        st.caption(_section_display.get(dominant, f"Links sourced from: {dominant}"))
 
         # Details table
         if results:

@@ -291,16 +291,23 @@ def _detect_url_patterns(links: list[dict], min_group_size: int = 5) -> list[dic
     for pattern, members in sorted_patterns[:10]:
         if len(members) < min_group_size:
             continue
-        # Pick first 3 links as samples
+        # Pick first 3 links as samples (main_content links appear first due to priority ordering)
         sample_links = [
-            {"text": m.get("text", "")[:60], "url": m["url"]}
+            {
+                "text": m.get("text", "")[:60],
+                "url": m["url"],
+                "section": m.get("section", "unknown"),
+            }
             for m in members[:3]
         ]
+        section_counts = Counter(m.get("section", "unknown") for m in members)
+        dominant_section = section_counts.most_common(1)[0][0]
         results.append({
             "pattern": pattern,
             "count": len(members),
             "label": f"{len(members)} links matching {pattern}",
             "sample_links": sample_links,
+            "dominant_section": dominant_section,
         })
 
     return results
@@ -367,6 +374,7 @@ def group_links_by_section(soup: BeautifulSoup, list_url: str) -> dict:
             "url": absolute,
             "text": link_text[:80] if link_text else "",
             "score": score,
+            "section": section,
         }
 
         sections[section].append(link_info)
@@ -375,10 +383,11 @@ def group_links_by_section(soup: BeautifulSoup, list_url: str) -> dict:
     for section_key in sections:
         sections[section_key].sort(key=lambda x: x["score"], reverse=True)
 
-    # Detect URL patterns across all links (primarily main_content)
+    # Detect URL patterns — main content first so members[:3] samples prefer exhibitor cards
+    _section_priority = ["main_content", "other", "sidebar", "header", "navigation", "footer"]
     all_links = []
-    for section_links in sections.values():
-        all_links.extend(section_links)
+    for _sec in _section_priority:
+        all_links.extend(sections.get(_sec, []))
     sections["patterns"] = _detect_url_patterns(all_links)
 
     return sections
